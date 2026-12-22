@@ -7,19 +7,29 @@
     "url": "git+https://github.com/botmux-ai/botmux-plugin-agent-chrome.git"
   },
   "type": "commonjs",
+  "packageManager": "bun@1.5.0",
   "keywords": [
     "botmux-plugin"
   ],
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "scripts": {
-    "build": "node ./scripts/build.mjs",
-    "validate": "node ./scripts/validate.mjs",
-    "test": "npm run build && npm run validate && node ./test/check-cursor-scale.mjs && node ./test/check-runtime-home.js && node ./test/check-launcher-runtime.js && node ./test/check-session-context.js && node ./test/check-broker-binding.js && node ./test/check-vnc-password.js && node ./test/check-dashboard-copy.js",
-    "prepublishOnly": "npm test"
+    "typecheck": "bun check",
+    "build": "bun run scripts/build.ts",
+    "validate": "bun run scripts/validate.ts",
+    "test:unit": "bun test test/unit",
+    "test:integration": "bun test test/integration",
+    "test:e2e": "ACS_RUN_HOST_E2E=1 bun test test/e2e",
+    "test": "bun run build && bun run validate && bun test test/unit test/integration",
+    "prepublishOnly": "bun run test"
   },
   "devDependencies": {
     "@novnc/novnc": "1.7.0",
+    "@types/bun": "^1.5.0",
+    "@types/node": "^22.15.0",
+    "@types/ws": "^8.18.1",
     "chrome-devtools-mcp": "1.5.0",
-    "esbuild": "^0.28.0",
     "puppeteer-core": "^25.2.1",
     "react": "^19.2.7",
     "ws": "^8.18.0"

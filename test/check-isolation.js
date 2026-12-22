@@ -5,9 +5,14 @@
 //  - provisioning 落了 manifest
 const { CDP, waitManifest } = require('../lib/cdp');
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
 const BROKER = `http://127.0.0.1:${process.env.ACS_BROKER_PORT || 9300}`;
-const MANIFESTS = process.env.ACS_MANIFESTS || '/data00/home/wanghao.muchen/agent-chrome/run/manifests';
+// Fallback mirrors bin/env.sh ($HOME/.agent-chrome/run/manifests); the normal
+// host harness exports ACS_MANIFESTS explicitly.
+const MANIFESTS = process.env.ACS_MANIFESTS
+  || path.join(process.env.AGENT_CHROME_HOME || path.join(os.homedir(), '.agent-chrome'), 'run', 'manifests');
 const TA = 'sessAAAA' + Date.now();
 const TB = 'sessBBBB' + Date.now();
 

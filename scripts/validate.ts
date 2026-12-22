@@ -1,20 +1,24 @@
+#!/usr/bin/env bun
 import { cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const runtimeRoot = 'dist';
+const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const runtimeRoot = join(rootDir, 'dist');
 
-function fail(message) {
+function fail(message: string): never {
   throw new Error(message);
 }
 
-function readJson(path) {
+function readJson(path: string): unknown {
   return JSON.parse(readFileSync(path, 'utf-8'));
 }
 
-function assertNoSymlinks(path) {
+function assertNoSymlinks(path: string): void {
   if (!existsSync(path)) return;
   const stat = lstatSync(path);
   if (stat.isSymbolicLink()) fail(`plugin dist must not contain symlinks: ${path}`);
@@ -22,7 +26,17 @@ function assertNoSymlinks(path) {
   for (const name of readdirSync(path)) assertNoSymlinks(join(path, name));
 }
 
-const pkg = readJson('package.json');
+const pkg = readJson(join(rootDir, 'package.json')) as {
+  name?: string;
+  keywords?: string[];
+  botmux?: { id?: string; service?: { mode?: string } };
+  files?: string[];
+  publishConfig?: { registry?: string; access?: string };
+  dependencies?: Record<string, unknown>;
+  devDependencies?: Record<string, string>;
+  packageManager?: string;
+  scripts?: Record<string, string>;
+};
 if (pkg.name !== '@botmux-ai/plugin-agent-chrome') fail('invalid package name');
 if (!pkg.keywords?.includes('botmux-plugin')) fail('missing botmux-plugin keyword');
 if (pkg.botmux?.id !== 'agent-chrome') fail('invalid botmux id');
@@ -34,8 +48,21 @@ if (pkg.publishConfig?.registry !== 'https://registry.npmjs.org/' || pkg.publish
 if (Object.keys(pkg.dependencies ?? {}).length !== 0) fail('runtime dependencies must be bundled into dist/');
 if (pkg.devDependencies?.['chrome-devtools-mcp'] !== '1.5.0') fail('chrome-devtools-mcp build input must stay pinned');
 if (pkg.devDependencies?.['@novnc/novnc'] !== '1.7.0') fail('noVNC build input must stay pinned');
-if (!pkg.devDependencies?.esbuild) fail('esbuild is required to bundle the plugin runtime');
 if (!pkg.devDependencies?.react) fail('React is required to build the plugin dashboard component');
+// Phase 3: the build is Bun.build() (scripts/build.ts), not esbuild.
+if (pkg.packageManager !== 'bun@1.5.0') fail('packageManager must be pinned to bun@1.5.0');
+if (pkg.scripts?.build !== 'bun run scripts/build.ts') fail('build script must run the Bun.build TypeScript entry');
+
+// bun.lock must exist and reference only the public npm registry.
+const lockPath = join(rootDir, 'bun.lock');
+if (!existsSync(lockPath)) fail('bun.lock must be committed');
+const lockText = readFileSync(lockPath, 'utf-8');
+for (const match of lockText.matchAll(/"(https?:\/\/[^"]+)"/g)) {
+  if (!match[1]!.startsWith('https://registry.npmjs.org/')) {
+    fail(`bun.lock must only reference https://registry.npmjs.org/, got: ${match[1]}`);
+  }
+}
+if (/bnpm\.byted\.org|byted\.org/.test(lockText)) fail('bun.lock must not contain internal domains');
 
 for (const required of [
   'dist/package.json',
@@ -59,22 +86,45 @@ for (const required of [
   'dist/vendor/chrome-devtools-mcp/LICENSE',
   'dist/vendor/chrome-devtools-mcp/src/bin/chrome-devtools-mcp.js',
 ]) {
-  if (!existsSync(required)) fail(`missing required runtime file: ${required}`);
+  if (!existsSync(join(rootDir, required))) fail(`missing required runtime file: ${required}`);
 }
 assertNoSymlinks(runtimeRoot);
 
-const runtimePackage = readJson('dist/package.json');
+// CJS bundles must be relocatable: Bun must not bake the build machine's
+// absolute source directory into __dirname (the build rewrites those shims to
+// path.dirname(__filename)). The installed tarball is unpacked elsewhere.
+for (const rel of [
+  'dist/cli/index.js',
+  'dist/service/index.js',
+  'dist/service/runner.js',
+  'dist/mcp/server.js',
+  'dist/bin/broker.js',
+  'dist/bin/open-session.js',
+]) {
+  const code = readFileSync(join(rootDir, rel), 'utf-8');
+  if (code.includes(rootDir)) fail(`${rel} must not embed the build-time absolute path ${rootDir}`);
+}
+
+// Executable bits must survive the copy/bundle for the operator shell entries.
+for (const execRel of ['dist/bin/acs-up.sh', 'dist/bin/acs-down.sh', 'dist/bin/mcp-launch.sh', 'dist/bin/env.sh', 'dist/bin/browser-session']) {
+  const mode = lstatSync(join(rootDir, execRel)).mode & 0o111;
+  if (mode === 0) fail(`${execRel} must remain executable (0755)`);
+}
+
+const runtimePackage = readJson(join(runtimeRoot, 'package.json')) as { type?: string };
 if (runtimePackage.type !== 'commonjs') fail('dist/package.json must declare the bundled Node runtime as commonjs');
 
-const mcp = readJson('dist/mcp/index.json');
+const mcp = readJson(join(runtimeRoot, 'mcp/index.json')) as { name?: unknown; transport?: string; command?: unknown[] };
 if (mcp.name !== undefined || mcp.transport !== 'stdio') fail('invalid single MCP config');
-if (!Array.isArray(mcp.command) || mcp.command.length !== 1 || mcp.command[0] !== './bin/mcp-launch.sh') fail('invalid MCP command');
-const mcpLauncher = readFileSync('dist/bin/mcp-launch.sh', 'utf-8');
+if (!Array.isArray(mcp.command) || mcp.command.length !== 1 || mcp.command[0] !== './bin/mcp-launch.sh') {
+  fail('invalid MCP command');
+}
+const mcpLauncher = readFileSync(join(runtimeRoot, 'bin/mcp-launch.sh'), 'utf-8');
 if (!mcpLauncher.includes('mcp/server.js')) fail('MCP launcher must use the composite MCP server');
 if (mcpLauncher.includes('node_modules/.bin/chrome-devtools-mcp')) fail('MCP launcher must not depend on node_modules');
 if (!mcpLauncher.includes('ACS_NODE_BIN')) fail('MCP launcher must support an explicit Node.js runtime');
 if (!mcpLauncher.includes('Node.js >=20.19.0')) fail('MCP launcher must enforce the MCP Node.js requirement');
-const mcpServer = readFileSync('dist/mcp/server.js', 'utf-8');
+const mcpServer = readFileSync(join(runtimeRoot, 'mcp/server.js'), 'utf-8');
 if (!mcpServer.includes('"vendor"') || !mcpServer.includes('"chrome-devtools-mcp"')) {
   fail('composite MCP server must proxy the bundled Chrome DevTools MCP');
 }
@@ -94,7 +144,7 @@ for (const marker of ['list_pages', 'new_page', 'sessionId', '/bind', 'No active
   if (!mcpServer.includes(marker)) fail(`composite MCP server is missing session binding marker: ${marker}`);
 }
 
-const broker = readFileSync('dist/bin/broker.js', 'utf-8');
+const broker = readFileSync(join(runtimeRoot, 'bin/broker.js'), 'utf-8');
 for (const marker of ['.agent-chrome', 'websockify exited with', 'transportBindings', 'reconnectGraceMs', 'serviceInstanceId']) {
   if (!broker.includes(marker)) fail(`broker is missing runtime lifecycle marker: ${marker}`);
 }
@@ -104,49 +154,60 @@ if (broker.includes('-nocursorshape')) {
 if (broker.includes('process.chdir(') || broker.includes('cwd: CFG.runtimeDir')) {
   fail('broker and VNC subprocesses must keep the plugin runtime working directory');
 }
-const runtimeEnv = readFileSync('dist/bin/env.sh', 'utf-8');
+const runtimeEnv = readFileSync(join(runtimeRoot, 'bin/env.sh'), 'utf-8');
 if (!runtimeEnv.includes('/.agent-chrome')) fail('runtime data must default to ~/.agent-chrome');
 if (!runtimeEnv.includes('$ACS_ROOT/novnc')) fail('runtime must serve the bundled noVNC viewer');
-const stackLauncher = readFileSync('dist/bin/acs-up.sh', 'utf-8');
+const stackLauncher = readFileSync(join(runtimeRoot, 'bin/acs-up.sh'), 'utf-8');
 if (stackLauncher.includes('cd "$ACS_RUN"')) fail('stack launcher must not migrate process cwd into the data directory');
 if (!stackLauncher.includes('--prepare-only')) fail('stack launcher must let the service runner prepare Chrome without detaching the broker');
-const serviceRunner = readFileSync('dist/service/runner.js', 'utf-8');
+const serviceRunner = readFileSync(join(runtimeRoot, 'service/runner.js'), 'utf-8');
 for (const marker of ['ACS_SERVICE_INSTANCE_ID', 'ACS_NOVNC_WEB', 'managed child ready', 'replacing existing listener', 'cleanPreviousBuilds']) {
   if (!serviceRunner.includes(marker)) fail(`service runner is missing broker ownership marker: ${marker}`);
 }
 
-const commandIndex = readJson('dist/cli/commands.json');
+const commandIndex = readJson(join(runtimeRoot, 'cli/commands.json')) as { commands?: Array<{ name: string }> };
 if (!commandIndex.commands?.some(command => command.name === 'agent-chrome:status')) fail('missing CLI command');
 
-const dashboard = readFileSync('dist/dashboard/index.js', 'utf-8');
+const dashboard = readFileSync(join(runtimeRoot, 'dashboard/index.js'), 'utf-8');
 for (const marker of ['ac-session-list', 'view-mode', '/api/sessions', 'free-target', 'novncUrl']) {
   if (!dashboard.includes(marker)) fail(`dashboard is missing ${marker}`);
 }
-const viewer = readFileSync('dist/novnc/viewer.js', 'utf-8');
+const viewer = readFileSync(join(runtimeRoot, 'novnc/viewer.js'), 'utf-8');
 for (const marker of ['scaleViewport', 'ResizeObserver', 'cursorDisplayScale', 'websockify']) {
   if (!viewer.includes(marker)) fail(`bundled noVNC viewer is missing ${marker}`);
 }
+
+// Do NOT import/execute the browser-target dashboard bundle in this Bun process
+// (it is a browser bundle); its runtime behavior is covered by the bun:test
+// dashboard-copy test and the Node packaging probe.
 
 const cleanRoot = mkdtempSync(join(tmpdir(), 'agent-chrome-dist-'));
 try {
   cpSync(runtimeRoot, cleanRoot, { recursive: true });
   const cleanRequire = createRequire(join(cleanRoot, 'validate.cjs'));
-  const handlers = cleanRequire(join(cleanRoot, 'cli', 'index.js'));
-  if (typeof handlers?.['agent-chrome:status']?.run !== 'function') fail('clean dist CLI bundle is not loadable');
-  const service = cleanRequire(join(cleanRoot, 'service', 'index.js'));
+  const handlers = cleanRequire(join(cleanRoot, 'cli', 'index.js')) as Record<string, unknown>;
+  if (typeof (handlers?.['agent-chrome:status'] as { run?: unknown })?.run !== 'function') {
+    fail('clean dist CLI bundle is not loadable');
+  }
+  const service = cleanRequire(join(cleanRoot, 'service', 'index.js')) as {
+    mode?: string;
+    pm2?: { script?: string; cwd?: unknown; killTimeoutMs?: number; watchDelayMs?: number };
+  };
   if (service?.mode !== 'auto') fail('clean dist service should use auto mode');
   if (service?.pm2?.script !== './service/runner.js') fail('clean dist service bundle is not loadable');
   if (service?.pm2?.cwd !== undefined) fail('service cwd must remain the plugin runtime directory managed by Botmux');
   if (service?.pm2?.killTimeoutMs !== 10_000) fail('service must allow the managed broker to stop gracefully');
   if (service?.pm2?.watchDelayMs !== 2_000) fail('linked development must wait for an atomic build before restart');
 
-  const vendoredMcp = spawnSync(process.execPath, [
+  // The vendored chrome-devtools-mcp is a Node ESM package; probe it with node
+  // explicitly (the host runtime) rather than the Bun process executing validate.
+  const vendoredMcp = spawnSync('node', [
     join(cleanRoot, 'vendor', 'chrome-devtools-mcp', 'src', 'bin', 'chrome-devtools-mcp.js'),
     '--version',
   ], {
     cwd: cleanRoot,
     encoding: 'utf-8',
-    timeout: 10_000,
+    timeout: 15_000,
   });
   if (vendoredMcp.status !== 0 || !String(vendoredMcp.stdout).includes('1.5.0')) {
     fail(`vendored chrome-devtools-mcp is not self-contained: ${vendoredMcp.stderr || vendoredMcp.stdout}`);

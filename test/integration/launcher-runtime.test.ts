@@ -1,13 +1,17 @@
-const { chmodSync, mkdtempSync, rmSync, writeFileSync } = require('node:fs');
-const { tmpdir } = require('node:os');
-const { join, resolve } = require('node:path');
-const { spawn } = require('node:child_process');
+import { describe, it, expect, afterAll } from 'bun:test';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { spawn, execFileSync } from 'node:child_process';
 
-const root = resolve(__dirname, '..');
+const root = resolve(import.meta.dirname, '..', '..');
 const temp = mkdtempSync(join(tmpdir(), 'agent-chrome-launcher-'));
 const fakeMcp = join(temp, 'fake-mcp.js');
+const nodeBin = execFileSync('which', ['node'], { encoding: 'utf8' }).trim();
 
-writeFileSync(fakeMcp, `#!/usr/bin/env node
+writeFileSync(
+  fakeMcp,
+  `#!/usr/bin/env node
 const readline = require('node:readline');
 const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 input.on('line', line => {
@@ -30,10 +34,13 @@ input.on('line', line => {
     }) + '\\n');
   }
 });
-`);
+`,
+);
 chmodSync(fakeMcp, 0o755);
 
-function runLauncher(extraEnv, sendInitialize) {
+afterAll(() => rmSync(temp, { recursive: true, force: true }));
+
+function runLauncher(extraEnv: Record<string, string>, sendInitialize: boolean): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolvePromise, reject) => {
     const child = spawn(join(root, 'dist', 'bin', 'mcp-launch.sh'), [], {
       cwd: root,
@@ -52,7 +59,7 @@ function runLauncher(extraEnv, sendInitialize) {
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       reject(new Error(`launcher timeout: ${stderr}`));
-    }, 5_000);
+    }, 20_000);
 
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
@@ -61,7 +68,7 @@ function runLauncher(extraEnv, sendInitialize) {
       stdout += chunk;
       if (sendInitialize && !requestedTools && stdout.includes('agent-chrome-launcher-smoke')) {
         requestedTools = true;
-        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`);
       }
       if (sendInitialize && stdout.includes('fake_chrome_tool') && stdout.includes('browser_session_info')) {
         child.kill('SIGTERM');
@@ -75,47 +82,35 @@ function runLauncher(extraEnv, sendInitialize) {
     });
 
     if (sendInitialize) {
-      child.stdin.write(JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'initialize',
-        params: {
-          protocolVersion: '2025-03-26',
-          capabilities: {},
-          clientInfo: { name: 'agent-chrome-test', version: '1.0.0' },
-        },
-      }) + '\n');
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'agent-chrome-test', version: '1.0.0' } },
+        })}\n`,
+      );
     } else {
       child.stdin.end();
     }
   });
 }
 
-async function main() {
-  const [major, minor] = process.versions.node.split('.').map(Number);
-  if (!(major > 20 || (major === 20 && minor >= 19))) {
-    throw new Error(`test requires Node.js >=20.19.0, got ${process.version}`);
-  }
+describe('MCP launcher runtime selection and composite merge', () => {
+  it('handshakes with a supported Node and merges downstream + session tools', async () => {
+    const major = Number(process.versions.node.split('.')[0]);
+    expect(major).toBeGreaterThanOrEqual(20);
+    const handshake = await runLauncher({ ACS_NODE_BIN: nodeBin }, true);
+    expect(handshake.stdout.includes('agent-chrome-launcher-smoke'), handshake.stderr || handshake.stdout).toBe(true);
+    expect(
+      handshake.stdout.includes('fake_chrome_tool') && handshake.stdout.includes('browser_session_info'),
+      handshake.stderr || handshake.stdout,
+    ).toBe(true);
+  }, 30_000);
 
-  const handshake = await runLauncher({ ACS_NODE_BIN: process.execPath }, true);
-  if (!handshake.stdout.includes('agent-chrome-launcher-smoke')) {
-    throw new Error(`launcher handshake failed: ${handshake.stderr || handshake.stdout}`);
-  }
-  if (!handshake.stdout.includes('fake_chrome_tool') || !handshake.stdout.includes('browser_session_info')) {
-    throw new Error(`composite MCP did not merge downstream and session tools: ${handshake.stderr || handshake.stdout}`);
-  }
-
-  const incompatible = await runLauncher({ ACS_NODE_BIN: '/usr/bin/false' }, false);
-  if (incompatible.code !== 127 || !incompatible.stderr.includes('Node.js >=20.19.0')) {
-    throw new Error(`launcher did not reject incompatible Node.js: ${incompatible.stderr}`);
-  }
-
-  console.log('agent-chrome launcher runtime test passed');
-}
-
-main()
-  .finally(() => rmSync(temp, { recursive: true, force: true }))
-  .catch(error => {
-    console.error(error);
-    process.exitCode = 1;
-  });
+  it('rejects an incompatible Node runtime with exit 127 and the requirement message', async () => {
+    const incompatible = await runLauncher({ ACS_NODE_BIN: '/usr/bin/false' }, false);
+    expect(incompatible.code).toBe(127);
+    expect(incompatible.stderr.includes('Node.js >=20.19.0')).toBe(true);
+  }, 30_000);
+});

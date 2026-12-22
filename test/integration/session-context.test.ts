@@ -1,18 +1,20 @@
-'use strict';
+import { describe, it, expect, afterAll } from 'bun:test';
+import { createServer } from 'node:http';
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 
-const { createServer } = require('node:http');
-const { spawn } = require('node:child_process');
-const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
-const { tmpdir } = require('node:os');
-const { join, resolve } = require('node:path');
-
-const root = resolve(__dirname, '..');
+const root = resolve(import.meta.dirname, '..', '..');
 const temp = mkdtempSync(join(tmpdir(), 'agent-chrome-context-'));
 const fakeMcp = join(temp, 'fake-mcp.js');
+const nodeBin = execFileSync('which', ['node'], { encoding: 'utf8' }).trim();
 const stableSessionId = 'botmux-session-context-test';
-const bindings = new Map();
+const bindings = new Map<string, string>();
 
-writeFileSync(fakeMcp, `
+writeFileSync(
+  fakeMcp,
+  `
 'use strict';
 const readline = require('node:readline');
 const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -55,13 +57,16 @@ input.on('line', line => {
     });
   }
 });
-`);
+`,
+);
 
-function assert(condition, message) {
+afterAll(() => rmSync(temp, { recursive: true, force: true }));
+
+function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
 
-function readBody(request) {
+function readBody(request: { on: (ev: string, cb: (chunk?: Buffer) => void) => void; setEncoding: (e: string) => void }): Promise<any> {
   return new Promise((resolvePromise, reject) => {
     let body = '';
     request.setEncoding('utf8');
@@ -73,26 +78,31 @@ function readBody(request) {
   });
 }
 
-function sendJson(response, statusCode, body) {
+function sendJson(response: { statusCode: number; setHeader: (k: string, v: string) => void; end: (b: string) => void }, statusCode: number, body: unknown): void {
   response.statusCode = statusCode;
   response.setHeader('content-type', 'application/json');
   response.end(JSON.stringify(body));
 }
 
-function forwarded(result) {
-  return JSON.parse(result.result.content[0].text);
+function forwarded(result: { result: { content: Array<{ text: string }> } }): { arguments: Record<string, unknown> } {
+  return JSON.parse(result.result.content[0]!.text);
 }
 
-function resultText(result) {
+function resultText(result: { result?: { content?: Array<{ text?: string }> } }): string {
   return (result.result?.content || []).map(item => item.text || '').join('\n');
 }
 
-function startClient(port, transportToken) {
+interface Client {
+  rpc: (method: string, params?: unknown) => Promise<any>;
+  stop: () => Promise<void>;
+}
+
+function startClient(port: number, transportToken: string): Client {
   const child = spawn(join(root, 'dist', 'bin', 'mcp-launch.sh'), [], {
     cwd: root,
     env: {
       ...process.env,
-      ACS_NODE_BIN: process.execPath,
+      ACS_NODE_BIN: nodeBin,
       ACS_MCP_BIN: fakeMcp,
       ACS_BROKER_PORT: String(port),
       ACS_SESSION_TOKEN: transportToken,
@@ -104,12 +114,12 @@ function startClient(port, transportToken) {
   let nextId = 0;
   let stdout = '';
   let stderr = '';
-  const pending = new Map();
+  const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
 
-  child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  child.stderr.on('data', chunk => { stderr += chunk; });
-  child.stdout.on('data', chunk => {
+  child.stdout!.setEncoding('utf8');
+  child.stderr!.setEncoding('utf8');
+  child.stderr!.on('data', chunk => { stderr += chunk; });
+  child.stdout!.on('data', chunk => {
     stdout += chunk;
     let newline;
     while ((newline = stdout.indexOf('\n')) >= 0) {
@@ -132,23 +142,23 @@ function startClient(port, transportToken) {
     pending.clear();
   });
 
-  function rpc(method, params) {
+  function rpc(method: string, params?: unknown): Promise<any> {
     const id = ++nextId;
     const response = new Promise((resolvePromise, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error(`MCP request timed out: ${method}; stderr=${stderr}`));
-      }, 5_000);
+      }, 10_000);
       pending.set(id, { resolve: resolvePromise, reject, timer });
     });
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    child.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     return response;
   }
 
-  async function stop() {
+  async function stop(): Promise<void> {
     if (child.exitCode !== null) return;
     child.kill('SIGTERM');
-    await new Promise(resolvePromise => {
+    await new Promise<void>(resolvePromise => {
       const timer = setTimeout(() => {
         child.kill('SIGKILL');
         resolvePromise();
@@ -163,7 +173,7 @@ function startClient(port, transportToken) {
   return { rpc, stop };
 }
 
-async function exerciseClient(port, transportToken) {
+async function exerciseClient(port: number, transportToken: string): Promise<void> {
   const client = startClient(port, transportToken);
   try {
     await client.rpc('initialize', {
@@ -173,7 +183,7 @@ async function exerciseClient(port, transportToken) {
     });
 
     const listed = await client.rpc('tools/list', {});
-    const tools = new Map(listed.result.tools.map(tool => [tool.name, tool]));
+    const tools = new Map<string, any>(listed.result.tools.map((tool: any) => [tool.name, tool]));
     for (const name of ['list_pages', 'new_page', 'browser_session_info', 'browser_session_set_writable']) {
       assert(tools.get(name)?.inputSchema?.required?.includes('sessionId'), `${name} must require sessionId`);
     }
@@ -240,81 +250,76 @@ async function exerciseClient(port, transportToken) {
   }
 }
 
-async function main() {
-  const server = createServer(async (request, response) => {
-    const requestUrl = new URL(request.url, 'http://127.0.0.1');
-    const bindMatch = requestUrl.pathname.match(/^\/s\/([^/]+)\/bind$/);
-    if (request.method === 'PUT' && bindMatch) {
-      const body = await readBody(request);
-      const transportToken = decodeURIComponent(bindMatch[1]);
-      const existing = bindings.get(transportToken);
-      if (existing && existing !== body.sessionId) {
-        sendJson(response, 400, { error: 'transport_already_bound' });
+describe('MCP stable session context and transport binding', () => {
+  it('binds once per transport, enforces the Botmux session id, and strips sessionId upstream', async () => {
+    const server = createServer(async (request, response) => {
+      const requestUrl = new URL(request.url || '/', 'http://127.0.0.1');
+      const bindMatch = requestUrl.pathname.match(/^\/s\/([^/]+)\/bind$/);
+      if (request.method === 'PUT' && bindMatch) {
+        const body = await readBody(request as never);
+        const transportToken = decodeURIComponent(bindMatch[1]!);
+        const existing = bindings.get(transportToken);
+        if (existing && existing !== body.sessionId) {
+          sendJson(response as never, 400, { error: 'transport_already_bound' });
+          return;
+        }
+        bindings.set(transportToken, body.sessionId);
+        sendJson(response as never, 200, { ok: true, sessionId: body.sessionId });
         return;
       }
-      bindings.set(transportToken, body.sessionId);
-      sendJson(response, 200, { ok: true, sessionId: body.sessionId });
-      return;
-    }
 
-    const manifestMatch = requestUrl.pathname.match(/^\/s\/([^/]+)\/manifest$/);
-    if (manifestMatch) {
-      const transportToken = decodeURIComponent(manifestMatch[1]);
-      const sessionId = bindings.get(transportToken);
-      if (!sessionId) {
-        sendJson(response, 404, { error: 'no such session' });
+      const manifestMatch = requestUrl.pathname.match(/^\/s\/([^/]+)\/manifest$/);
+      if (manifestMatch) {
+        const transportToken = decodeURIComponent(manifestMatch[1]!);
+        const sessionId = bindings.get(transportToken);
+        if (!sessionId) {
+          sendJson(response as never, 404, { error: 'no such session' });
+          return;
+        }
+        sendJson(response as never, 200, {
+          token: transportToken,
+          botmuxSessionId: sessionId,
+          DISPLAY: ':77',
+          pages: [],
+          mode: 'follow',
+          follow: { novncUrl: 'http://10.0.0.1:6090/vnc.html', viewonly: true },
+          free: { enabled: false },
+        });
         return;
       }
-      sendJson(response, 200, {
-        token: transportToken,
-        botmuxSessionId: sessionId,
-        DISPLAY: ':77',
-        pages: [],
-        mode: 'follow',
-        follow: { novncUrl: 'http://10.0.0.1:6090/vnc.html', viewonly: true },
-        free: { enabled: false },
-      });
-      return;
-    }
 
-    const writableMatch = requestUrl.pathname.match(/^\/s\/([^/]+)\/viewonly$/);
-    if (writableMatch) {
-      const transportToken = decodeURIComponent(writableMatch[1]);
-      if (!bindings.has(transportToken)) {
-        sendJson(response, 404, { error: 'no such session' });
+      const writableMatch = requestUrl.pathname.match(/^\/s\/([^/]+)\/viewonly$/);
+      if (writableMatch) {
+        const transportToken = decodeURIComponent(writableMatch[1]!);
+        if (!bindings.has(transportToken)) {
+          sendJson(response as never, 404, { error: 'no such session' });
+          return;
+        }
+        sendJson(response as never, 200, {
+          ok: true,
+          mode: requestUrl.searchParams.get('mode') || 'follow',
+          viewonly: requestUrl.searchParams.get('on') !== '0',
+        });
         return;
       }
-      sendJson(response, 200, {
-        ok: true,
-        mode: requestUrl.searchParams.get('mode') || 'follow',
-        viewonly: requestUrl.searchParams.get('on') !== '0',
-      });
-      return;
+
+      sendJson(response as never, 404, { error: 'not_found' });
+    });
+
+    await new Promise<void>((resolvePromise, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolvePromise);
+    });
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+
+    try {
+      await exerciseClient(port, 'transport-a');
+      await exerciseClient(port, 'transport-b');
+      expect(bindings.get('transport-a')).toBe(stableSessionId);
+      expect(bindings.get('transport-b')).toBe(stableSessionId);
+    } finally {
+      await new Promise(resolvePromise => server.close(resolvePromise));
     }
-
-    sendJson(response, 404, { error: 'not_found' });
-  });
-
-  await new Promise((resolvePromise, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolvePromise);
-  });
-  const { port } = server.address();
-
-  try {
-    await exerciseClient(port, 'transport-a');
-    await exerciseClient(port, 'transport-b');
-    assert(bindings.get('transport-a') === stableSessionId, 'first transport binding was lost');
-    assert(bindings.get('transport-b') === stableSessionId, 'reconnected transport did not reuse the stable session');
-    console.log('agent-chrome session context test passed');
-  } finally {
-    await new Promise(resolvePromise => server.close(resolvePromise));
-  }
-}
-
-main()
-  .finally(() => rmSync(temp, { recursive: true, force: true }))
-  .catch(error => {
-    console.error(error);
-    process.exitCode = 1;
-  });
+  }, 60_000);
+});

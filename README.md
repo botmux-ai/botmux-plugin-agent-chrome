@@ -116,18 +116,27 @@ standalone viewer with its own page switcher is intentionally deferred.
 
 ## Local Development
 
+Build and test use [Bun 1.5](https://bun.sh/) (`packageManager` is pinned to
+`bun@1.5.0`); the packaged CJS runtime is also verified under Node 22+.
+
 ```bash
-npm install
-npm test
+bun install --frozen-lockfile
+bun run build      # Bun.build -> dist/（Node 入口 target:node + CJS，Dashboard/noVNC target:browser + ESM）
+bun run validate   # dist 结构与契约标记校验
+bun test           # 单元 + 集成（hermetic，假 Chrome/临时目录）；主机 e2e 默认 skip
+bun run test       # build + validate + unit/integration（等价 prepublishOnly）
 botmux plugin install . --link
 botmux plugin enable agent-chrome
 botmux plugin service start agent-chrome
 botmux agent-chrome:status
 ```
 
-Publish from the repository root with `npm publish`. The root `package.json` is
-the npm envelope; Botmux discards it after reading the manifest and installs
-only `dist/`.
+`bun.lock` only references the public `https://registry.npmjs.org/` registry and
+passes a fresh empty-cache `bun install --frozen-lockfile --no-cache`.
+
+Publish from the repository root with `npm publish` (OIDC Trusted Publishing via
+the `publish.yml` tag workflow). The root `package.json` is the npm envelope;
+Botmux installs only `dist/`.
 
 ## ACS Architecture
 
@@ -220,18 +229,27 @@ If `x11vnc -storepasswd` is unavailable, the broker falls back to the
 
 ## Test Coverage From ACS
 
-The original ACS test scripts are preserved under `test/`:
+The hermetic gate suite is migrated to `bun:test` under `test/unit` and
+`test/integration` (cursor scaling, runtime-home layout, MCP launcher/merge,
+stable session binding, broker binding/remote access, VNC password lifecycle,
+dashboard copy helper, and tarball packaging with Node + Bun dual-runtime
+probes, MCP handshake, and a service-runner process smoke). It uses fake Chrome
+and temporary directories and needs no real X/Chrome.
+
+The original full-stack ACS scenarios are preserved as `test/check-*.js` and
+require Chrome, Xvfb, xdotool, x11vnc, websockify, and the local runtime:
 
 - `check-dpr.js`
 - `check-window-map.js`
 - `check-isolation.js`
 - `check-vnc.js`
-- `check-vnc-password.js`
 - `check-puppeteer.js`
 - `check-writable-toggle.js`
 - `check-view-modes.js`
 - `check-3session.js`
+- `check-concurrent-create.js`
 - `check-mcp-e2e.js`
 
-These tests require Chrome, Xvfb, xdotool, x11vnc, websockify, and the
-local machine runtime environment.
+They are collected by `test/e2e/host-stack.test.ts` but skipped unless
+`ACS_RUN_HOST_E2E=1` and a broker is reachable; `test/run-all.sh` remains the
+direct host-stack orchestrator.
