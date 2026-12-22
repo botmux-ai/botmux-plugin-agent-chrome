@@ -319,7 +319,29 @@ describe('Agent Chrome tarball packaging and Node + Bun compatibility', () => {
             void tick();
           });
           expect(healthy.serviceInstanceId).toBeTruthy();
-          expect(runnerOut.includes('managed child ready')).toBe(true);
+          // The runner emits "managed child ready" only after its OWN health poll
+          // resolves (service/runner.js), which can land a moment after this test's
+          // direct /health probe succeeds. Poll for the marker instead of asserting
+          // it synchronously to avoid an ordering race on slower CI runners.
+          await new Promise<void>((resolvePromise, reject) => {
+            const markerDeadline = Date.now() + 15_000;
+            const tickMarker = () => {
+              if (runnerOut.includes('managed child ready')) {
+                resolvePromise();
+                return;
+              }
+              if (runner.exitCode !== null) {
+                reject(new Error(`runner exited before ready marker: code=${runner.exitCode} err=${runnerErr}`));
+                return;
+              }
+              if (Date.now() > markerDeadline) {
+                reject(new Error(`ready marker timeout. out=${runnerOut} err=${runnerErr}`));
+                return;
+              }
+              setTimeout(tickMarker, 100);
+            };
+            tickMarker();
+          });
         } finally {
           const code = await new Promise<number | null>(resolvePromise => {
             const timer = setTimeout(() => runner.kill('SIGKILL'), 15_000);
