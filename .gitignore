@@ -9,3 +9,4 @@ tmp/
 run/
 logs/
 .dist-previous-*/
+.dist-next-*/

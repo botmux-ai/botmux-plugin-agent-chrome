@@ -49,16 +49,22 @@ jobs:
       - name: Upgrade npm for trusted publishing
         run: npm install -g npm@^11.5.1 && npm --version
 
-      - name: Install dependencies
-        run: npm ci --no-audit --no-fund
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
 
-      - name: Verify install
-        run: test -d node_modules/esbuild && test -d node_modules/ws
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Verify build inputs are present
+        run: test -d node_modules/ws && test -d node_modules/chrome-devtools-mcp && test -d node_modules/@novnc/novnc
 
       - name: Build and test
-        run: npm test
+        run: bun run test
 
       - name: Publish to npm
         # npm trusted publishing：用 OIDC 换发布凭证，不需要 NPM_TOKEN。
+        # prepublishOnly 会再跑一次完整 bun run test（构建+校验+测试）。
         # 前置：npmjs.com 包设置 → Trusted Publishers 添加本仓库 + 本 workflow。
         run: npm publish --access public --provenance

@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Node 22 is the host runtime: the packaging test runs CJS bundles and the
+      # MCP/runner probes under both Node and Bun.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Build, validate and run unit + integration tests
+        run: bun run test
