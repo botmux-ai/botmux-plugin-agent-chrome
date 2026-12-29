@@ -7,6 +7,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -133,6 +134,23 @@ function readState(env: RunnerEnv): { consecutiveFailures: number; lastBackoffMs
   return JSON.parse(readFileSync(env.stateFile, 'utf8'));
 }
 
+function listFiles(dir: string): string[] {
+  const out: string[] = [];
+  const walk = (current: string): void => {
+    let entries: string[] = [];
+    try { entries = readdirSync(current); } catch { return; }
+    for (const entry of entries) {
+      const full = join(current, entry);
+      try {
+        if (statSync(full).isDirectory()) walk(full);
+        else out.push(full);
+      } catch { /* raced removal */ }
+    }
+  };
+  walk(dir);
+  return out;
+}
+
 afterAll(() => rmSync(testRoot, { recursive: true, force: true }));
 
 describe('service runner startup failure backoff', () => {
@@ -179,6 +197,35 @@ describe('service runner startup failure backoff', () => {
     expect(elapsed).toBeLessThan(3_000);
     // Failure state was retained for the next supervisor restart.
     expect(readState(env)?.consecutiveFailures).toBe(1);
+  });
+
+  it('still backs off when failure state cannot be persisted and leaves no tmp file', async () => {
+    const env = prepareRunner({ failUp: true });
+    env.brokerPort = await freePort();
+
+    // ACS_RUN points through a regular file, so mkdir/write fail with ENOTDIR
+    // for any user (including root) while read() simply sees no state.
+    const blockerFile = join(env.home, 'blocker-file');
+    writeFileSync(blockerFile, 'not a directory');
+    const blockedRun = join(blockerFile, 'run');
+
+    const started = Date.now();
+    const result = await runRunnerOnce(env, {
+      ACS_RUN: blockedRun,
+      ACS_BACKOFF_SCHEDULE_MS: '150,400',
+    });
+    const elapsed = Date.now() - started;
+
+    expect(result.code, result.err + result.out).toBe(1);
+    // Must honor the backoff sleep rather than exiting immediately after the
+    // persistence error (~83 ms in the reported failure).
+    expect(elapsed).toBeGreaterThanOrEqual(150 - 50);
+    expect(elapsed).toBeLessThan(5_000);
+
+    // No temp file residue and no state file under the unwritable path.
+    expect(existsSync(join(blockedRun, 'start-failure-state.json'))).toBe(false);
+    const leftovers = listFiles(env.home).filter(name => name.includes('.tmp-'));
+    expect(leftovers).toEqual([]);
   });
 
   it('resets the failure count after a stable health window and runs periodic cleanup', async () => {

@@ -140,6 +140,36 @@ acs_reclaim_stale_display() {
   return 0
 }
 
+# Remove lock/socket artifacts left by an Xvfb process we started and have
+# since terminated. The lock PID is double-checked against the known child so
+# an instance owned by another process is never deleted. Returns 0 when the
+# artifacts are gone (or were already absent), 1 when left untouched because
+# the socket is live or the lock owner differs.
+acs_remove_own_xvfb_artifacts() {
+  local xp="$1" sock lock pid
+  sock="$(acs_x_socket_path)" || return 1
+  lock="$(acs_x_lock_path)" || return 1
+
+  if acs_socket_connectable "$sock"; then
+    echo "[display] $sock is connectable; leaving display artifacts in place" >&2
+    return 1
+  fi
+
+  if [ -e "$lock" ]; then
+    pid="$(acs_lock_pid "$lock" || true)"
+    if [ "$pid" = "$xp" ]; then
+      rm -f "$lock" "$sock" 2>/dev/null || true
+      echo "[display] removed stale lock/socket left by Xvfb pid $xp" >&2
+      return 0
+    fi
+    echo "[display] lock owner pid ${pid:-unknown} differs from Xvfb pid $xp; leaving it untouched" >&2
+    return 1
+  fi
+
+  rm -f "$sock" 2>/dev/null || true
+  return 0
+}
+
 # Launch Xvfb and wait until its socket is connectable, failing fast if the
 # child dies. ACS_LOGS must be set by env.sh.
 acs_start_xvfb() {
@@ -169,6 +199,9 @@ acs_start_xvfb() {
       wait "$xp" 2>/dev/null || code=$?
       echo "[display] Xvfb exited early (code $code); tail of $ACS_LOGS/xvfb.log:" >&2
       tail -n 40 "$ACS_LOGS/xvfb.log" >&2 || true
+      # The dead child may have left its lock behind; remove it only when it
+      # still identifies this exact pid.
+      acs_remove_own_xvfb_artifacts "$xp" || true
       return 1
     fi
     if acs_socket_connectable "$sock"; then
@@ -178,7 +211,21 @@ acs_start_xvfb() {
     sleep "$interval"
   done
 
-  echo "[display] Xvfb did not become ready within $((retries * 100))ms; tail of $ACS_LOGS/xvfb.log:" >&2
+  echo "[display] Xvfb did not become ready within $((retries * 100))ms; terminating pid $xp" >&2
   tail -n 40 "$ACS_LOGS/xvfb.log" >&2 || true
+
+  # A hung Xvfb that stays alive would keep the lock and block every later
+  # self-heal attempt. Terminate and reap this child before touching artifacts.
+  kill "$xp" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    kill -0 "$xp" 2>/dev/null || break
+    sleep 0.05
+  done
+  if kill -0 "$xp" 2>/dev/null; then
+    kill -KILL "$xp" 2>/dev/null || true
+  fi
+  wait "$xp" 2>/dev/null || true
+
+  acs_remove_own_xvfb_artifacts "$xp" || true
   return 1
 }

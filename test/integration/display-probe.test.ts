@@ -16,8 +16,26 @@ const scripts = {
 };
 
 const activeMocks: Array<{ stop: () => void }> = [];
+const layouts: TempLayout[] = [];
+
+function newLayout(): TempLayout {
+  const layout = makeTempLayout();
+  layouts.push(layout);
+  return layout;
+}
+
+function killLockPid(layout: TempLayout): void {
+  try {
+    const pid = Number(readFileSync(join(layout.lockDir, '.X77-lock'), 'utf8').trim());
+    if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGKILL');
+  } catch {
+    // lock already removed
+  }
+}
+
 afterEach(() => {
   for (const mock of activeMocks.splice(0)) mock.stop();
+  for (const layout of layouts.splice(0)) killLockPid(layout);
 });
 
 function displayEnv(layout: TempLayout, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
@@ -44,7 +62,7 @@ function deadPid(): number {
 
 describe('start-display.sh X liveness and stale lock recovery', () => {
   it('removes a stale dead-PID lock and dead socket, then starts Xvfb', async () => {
-    const layout = makeTempLayout();
+    const layout = newLayout();
     const mock = installMockXvfb(layout);
     activeMocks.push(mock);
 
@@ -83,7 +101,7 @@ describe('start-display.sh X liveness and stale lock recovery', () => {
   });
 
   it('reuses a live X server without launching another Xvfb', async () => {
-    const layout = makeTempLayout();
+    const layout = newLayout();
     const mock = installMockXvfb(layout);
     activeMocks.push(mock);
     await mock.launch('listen');
@@ -99,7 +117,7 @@ describe('start-display.sh X liveness and stale lock recovery', () => {
   });
 
   it('does not remove the lock of a live X server whose socket is not ready', async () => {
-    const layout = makeTempLayout();
+    const layout = newLayout();
     const mock = installMockXvfb(layout);
     activeMocks.push(mock);
     await mock.launch('nosocket');
@@ -115,7 +133,7 @@ describe('start-display.sh X liveness and stale lock recovery', () => {
   });
 
   it('reuses a live X server whose socket appears while recovery waits', async () => {
-    const layout = makeTempLayout();
+    const layout = newLayout();
     const mock = installMockXvfb(layout);
     activeMocks.push(mock);
     // Start the mock but do not await socket readiness; its lock exists first.
@@ -143,7 +161,7 @@ describe('start-display.sh X liveness and stale lock recovery', () => {
   });
 
   it('fails clearly when Xvfb is not installed', async () => {
-    const layout = makeTempLayout();
+    const layout = newLayout();
     const result = await runBash(
       scripts.display,
       [],
@@ -154,7 +172,7 @@ describe('start-display.sh X liveness and stale lock recovery', () => {
   });
 
   it('fails fast and prints the xvfb log when Xvfb exits immediately', async () => {
-    const layout = makeTempLayout();
+    const layout = newLayout();
     const mock = installMockXvfb(layout);
     activeMocks.push(mock);
 
@@ -172,8 +190,48 @@ describe('start-display.sh X liveness and stale lock recovery', () => {
     expect(result.stderr).toContain('mock Xvfb intentional early failure');
   });
 
+  it('terminates a hung Xvfb at timeout and a later launch recovers the display', async () => {
+    const layout = newLayout();
+    const mock = installMockXvfb(layout);
+
+    // First launch: Xvfb writes its lock but never opens the socket (hung).
+    const hung = await runBash(
+      scripts.display,
+      [],
+      displayEnv(layout, {
+        ACS_XVFB_BIN: mock.binPath,
+        ACS_TEST_XVFB_MODE: 'nosocket',
+        ACS_X_WAIT_RETRIES: '10',
+        ACS_X_WAIT_INTERVAL: '0.01',
+      }),
+      15_000,
+    );
+    expect(hung.code).not.toBe(0);
+    expect(hung.stderr).toContain('did not become ready');
+    expect(hung.stderr).toContain('terminating pid');
+    expect(hung.stderr).toContain('removed stale lock');
+    // The timed-out child and its lock must be gone so self-heal can proceed.
+    expect(existsSync(join(layout.lockDir, '.X77-lock'))).toBe(false);
+    expect(existsSync(join(layout.x11Dir, 'X77'))).toBe(false);
+
+    // Second launch with a healthy Xvfb must succeed instead of being blocked
+    // by the leftover live-looking lock.
+    const recovered = await runBash(
+      scripts.display,
+      [],
+      displayEnv(layout, {
+        ACS_XVFB_BIN: mock.binPath,
+        ACS_TEST_XVFB_MODE: 'listen',
+      }),
+      15_000,
+    );
+    expect(recovered.code, recovered.stderr + recovered.stdout).toBe(0);
+    expect(recovered.stdout).toContain('Xvfb ready');
+    expect(readInvocations(layout)).toHaveLength(2);
+  });
+
   it('skips openbox/xcompmgr with no command-not-found noise when absent', async () => {
-    const layout = makeTempLayout();
+    const layout = newLayout();
     const mock = installMockXvfb(layout);
     activeMocks.push(mock);
     await mock.launch('listen');

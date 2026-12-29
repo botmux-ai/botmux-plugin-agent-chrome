@@ -170,14 +170,9 @@ describe('cleanup.sh prelaunch', () => {
     const hashes = seedProtected(layout);
     seedJunk(layout);
 
-    // Long-lived process whose cmdline carries the exact user-data-dir.
-    const chromeLike = spawn(process.execPath, [
-      '-e',
-      'setInterval(() => {}, 1000)',
-      `--user-data-dir=${layout.profile}`,
-    ], { stdio: 'ignore' });
+    const chromeLike = spawnFakeChrome(layout, layout.profile);
     children.push(chromeLike);
-    await new Promise(resolve => setTimeout(resolve, 300));
+    await waitForProcessArg(chromeLike, layout.profile);
 
     const result = await runBash(cleanupScript, ['prelaunch'], cleanupEnv(layout));
     expect(result.code, result.stderr).toBe(0);
@@ -186,6 +181,45 @@ describe('cleanup.sh prelaunch', () => {
     expect(readdirSafe(join(layout.profile, 'BrowserMetrics'))).toHaveLength(2);
     expect(exists(join(layout.profile, 'Default', 'Cache', 'data_0'))).toBe(true);
     assertProtectedIntact(layout, hashes);
+  });
+
+  it('matches running Chrome and open handles literally for paths with + and [ characters', async () => {
+    const layout = makeTempLayout();
+    // Profile path containing regex/glob metacharacters.
+    const weirdProfile = join(layout.root, 'prof[+]dir');
+    const metricsDir = join(weirdProfile, 'BrowserMetrics');
+    mkdirSync(metricsDir, { recursive: true });
+    writeFileSync(join(metricsDir, 'held.pma'), Buffer.alloc(1024));
+    mkdirSync(join(weirdProfile, 'Default', 'Cache'), { recursive: true });
+    writeFileSync(join(weirdProfile, 'Default', 'Cache', 'data_0'), Buffer.alloc(3 * 1024 * 1024, 0x78));
+
+    const chromeLike = spawnFakeChrome(layout, weirdProfile);
+    children.push(chromeLike);
+    await waitForProcessArg(chromeLike, weirdProfile);
+
+    const env = cleanupEnv(layout, {
+      ACS_PROFILE: weirdProfile,
+      ACS_CHROME_CACHE_MAX_MB: '1',
+      ACS_METRICS_MIN_AGE_MIN: '0',
+      ACS_METRICS_KEEP: '0',
+    });
+
+    // Prelaunch must detect the running process by exact cmdline equality.
+    const pre = await runBash(cleanupScript, ['prelaunch'], env);
+    expect(pre.code, pre.stderr).toBe(0);
+    expect(pre.stdout).toContain('still owns');
+    expect(exists(join(weirdProfile, 'Default', 'Cache', 'data_0'))).toBe(true);
+
+    // Hold a metrics file open and confirm runtime protection uses literal
+    // readlink comparison (not glob/regex path matching).
+    const fd = openSync(join(metricsDir, 'held.pma'), 'r');
+    try {
+      const runtime = await runBash(cleanupScript, ['runtime'], env);
+      expect(runtime.code, runtime.stderr).toBe(0);
+      expect(exists(join(metricsDir, 'held.pma'))).toBe(true);
+    } finally {
+      closeSync(fd);
+    }
   });
 });
 
@@ -259,6 +293,31 @@ function exists(path: string): boolean {
   } catch {
     return false;
   }
+}
+
+// Spawn a long-lived interpreter process whose argv contains the exact
+// --user-data-dir argument (via a script file so the runtime does not parse
+// the flag as its own option).
+function spawnFakeChrome(layout: TempLayout, profile: string): ChildProcess {
+  const script = join(layout.binDir, 'fake-chrome.js');
+  writeFileSync(script, 'setInterval(() => {}, 1000);\n');
+  return spawn(process.execPath, [script, `--user-data-dir=${profile}`], { stdio: 'ignore' });
+}
+
+async function waitForProcessArg(child: ChildProcess, profile: string): Promise<void> {
+  const needle = `--user-data-dir=${profile}`;
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    try {
+      const cmdline = readFileSync(`/proc/${child.pid}/cmdline`, 'utf8').replace(/\0/g, '\n');
+      if (cmdline.includes(needle)) return;
+    } catch {
+      // process not visible yet
+    }
+    if (child.exitCode !== null) throw new Error('fake chrome process exited early');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error(`fake chrome did not expose ${needle}`);
 }
 
 function readdirSafe(path: string): string[] {

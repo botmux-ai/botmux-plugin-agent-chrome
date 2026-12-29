@@ -59,39 +59,33 @@ acs_canonical() {
 }
 PROFILE_REAL="$(acs_canonical "$PROFILE")"
 
+# Never operate on an empty root or "/"; a misconfigured override must fail
+# safe without deleting broad filesystem paths.
+for root_name in PROFILE LOGS TMPDIR_TO_CLEAN; do
+  root_value="${!root_name:-}"
+  if [ -z "$root_value" ] || [ "$root_value" = "/" ]; then
+    echo "[cleanup] refusing to run with unsafe $root_name='$root_value'; skipping" >&2
+    exit 0
+  fi
+done
+
 acs_note() { echo "[cleanup] $*"; }
 
 # Returns 0 if a Chrome main process with this exact --user-data-dir is alive.
-# Prefer pgrep/ps (fast); only fall back to a /proc sweep on minimal hosts,
-# where scanning every cmdline with fork+exec per PID can take many seconds on
-# a busy machine. Both the configured and canonical paths are matched because
-# the two may differ through a symlink/bind mount.
+# Compare NUL-separated cmdline arguments literally (grep -zFx) rather than
+# pgrep/ps regex matching: profile paths may contain regex/glob characters
+# such as '+' or '[' that would otherwise break the match. Both the configured
+# and canonical path forms are checked for symlink/bind-mount setups.
 acs_chrome_running() {
-  local needle proc cmdline arg
+  local needle
   local needles=("--user-data-dir=$PROFILE")
   if [ -n "${PROFILE_REAL:-}" ] && [ "$PROFILE_REAL" != "$PROFILE" ]; then
     needles+=("--user-data-dir=$PROFILE_REAL")
   fi
-  if command -v pgrep >/dev/null 2>&1; then
-    for needle in "${needles[@]}"; do
-      pgrep -f -- "$needle" >/dev/null 2>&1 && return 0
-    done
-    return 1
-  fi
-  if command -v ps >/dev/null 2>&1; then
-    for needle in "${needles[@]}"; do
-      ps -eo args= 2>/dev/null | grep -F -- "$needle" >/dev/null 2>&1 && return 0
-    done
-    return 1
-  fi
-  for proc in /proc/[0-9]*; do
-    [ -r "$proc/cmdline" ] || continue
-    cmdline="$(tr '\0' '\n' < "$proc/cmdline" 2>/dev/null || true)"
-    while IFS= read -r arg; do
-      for needle in "${needles[@]}"; do
-        [ "$arg" = "$needle" ] && return 0
-      done
-    done <<< "$cmdline"
+  for needle in "${needles[@]}"; do
+    if grep -zFxq -- "$needle" /proc/[0-9]*/cmdline 2>/dev/null; then
+      return 0
+    fi
   done
   return 1
 }
@@ -136,20 +130,11 @@ acs_clean_tmp() {
     -mmin "+$((TMP_AGE_HOURS * 60))" -delete 2>/dev/null || true
 }
 
-# Filled with absolute paths of BrowserMetrics files currently held open by
-# any process (Chrome's active .pma handle). Match both the configured and
-# canonical prefix because /proc fd targets are resolved paths.
+# All symlink targets of open file descriptors. Matching is done literally by
+# acs_file_is_open (fixed-string whole-line grep), so profile paths containing
+# glob metacharacters ('[', ']', '?', '*') do not break detection.
 acs_open_metrics_targets() {
-  {
-    find /proc/[0-9]*/fd \
-      \( -lname "*$PROFILE/BrowserMetrics/*" \
-         -o -lname "*$PROFILE_REAL/BrowserMetrics/*" \) \
-      -print 2>/dev/null \
-      | while IFS= read -r fd; do
-          readlink "$fd" 2>/dev/null || true
-        done \
-      | sort -u
-  } || true
+  find /proc/[0-9]*/fd -maxdepth 1 -type l -printf '%l\n' 2>/dev/null | sort -u
 }
 
 acs_file_is_open() {
@@ -240,7 +225,7 @@ acs_clean_shader_caches() {
     Default/DawnWebGPUCache \
     Default/DawnGraphiteCache; do
     [ -e "$PROFILE/$rel" ] || continue
-    rm -rf -- "$PROFILE/$rel" 2>/dev/null || true
+    rm -rf -- "${PROFILE:?}/$rel" 2>/dev/null || true
   done
 }
 

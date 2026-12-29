@@ -11,8 +11,11 @@ const state = require('../../lib/startup-state.js') as {
   parseMs: (v: unknown, fallback: number) => number;
   backoffDelayFor: (count: number, schedule: number[]) => number;
   createFailureTracker: (opts: { stateFile: string; schedule?: number[] }) => {
-    read: () => { consecutiveFailures: number; lastBackoffMs: number };
-    recordFailure: (kind: string, detail?: unknown) => { count: number; delayMs: number };
+    read: () => { consecutiveFailures: number; totalFailures: number; lastBackoffMs: number };
+    recordFailure: (
+      kind: string,
+      detail?: unknown,
+    ) => { count: number; delayMs: number; persisted?: boolean };
     reset: (reason?: string) => boolean;
   };
 };
@@ -91,5 +94,58 @@ describe('failure tracker persistence', () => {
     writeFileSync(stateFile, '{not json');
     expect(tracker.read().consecutiveFailures).toBe(0);
     expect(tracker.recordFailure('acs-up.sh')).toMatchObject({ count: 1, delayMs: 10 });
+  });
+
+  it('normalizes totalFailures to a finite non-negative integer', () => {
+    const tracker = state.createFailureTracker({ stateFile, schedule: [10] });
+    const { writeFileSync } = require('node:fs');
+    for (const [raw, expected] of [
+      [JSON.stringify({ consecutiveFailures: 2, totalFailures: '-5' }), 0],
+      [JSON.stringify({ consecutiveFailures: 2, totalFailures: 'bad' }), 0],
+      [JSON.stringify({ consecutiveFailures: 2, totalFailures: 3.9 }), 3],
+      [JSON.stringify({ consecutiveFailures: 2, totalFailures: 7 }), 7],
+    ] as Array<[string, number]>) {
+      writeFileSync(stateFile, raw);
+      expect(tracker.read().totalFailures).toBe(expected);
+    }
+  });
+
+  it('reports persistence failure and removes the temp file when rename fails', () => {
+    const fs = require('node:fs');
+    const tracker = state.createFailureTracker({ stateFile, schedule: [120] });
+    const realRename = fs.renameSync;
+    fs.renameSync = () => { throw new Error('EACCES: rename denied'); };
+    try {
+      const result = tracker.recordFailure('acs-up.sh', new Error('boom'));
+      // The in-memory count and backoff delay are still returned so the
+      // runner can sleep regardless of persistence.
+      expect(result.persisted).toBe(false);
+      expect(result.count).toBe(1);
+      expect(result.delayMs).toBe(120);
+    } finally {
+      fs.renameSync = realRename;
+    }
+    expect(existsSync(stateFile)).toBe(false);
+    const leftovers = fs.readdirSync(temp).filter((name: string) => name.includes('.tmp-'));
+    expect(leftovers).toEqual([]);
+  });
+
+  it('reset returns false without throwing when removal fails, then succeeds later', () => {
+    const fs = require('node:fs');
+    const tracker = state.createFailureTracker({ stateFile, schedule: [10] });
+    tracker.recordFailure('acs-up.sh');
+
+    const realRm = fs.rmSync;
+    fs.rmSync = () => { throw new Error('EBUSY'); };
+    try {
+      expect(() => tracker.reset()).not.toThrow();
+      expect(tracker.reset()).toBe(false);
+    } finally {
+      fs.rmSync = realRm;
+    }
+    // The file is still present after the failed reset.
+    expect(existsSync(stateFile)).toBe(true);
+    expect(tracker.reset()).toBe(true);
+    expect(existsSync(stateFile)).toBe(false);
   });
 });

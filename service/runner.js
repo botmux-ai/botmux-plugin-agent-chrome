@@ -18,6 +18,7 @@ const {
   parseMs,
   createFailureTracker,
 } = require('../lib/startup-state');
+const { createHealthMonitor } = require('../lib/health-monitor');
 
 const root = path.resolve(__dirname, '..');
 const runtimeRoot = process.env.ACS_ROOT || root;
@@ -69,11 +70,10 @@ const tracker = createFailureTracker({
 });
 
 let broker = null;
-let healthTimer = null;
+let healthMonitor = null;
 let cleanupTimer = null;
 let stopping = false;
 let failureHandling = false;
-let healthySince = null;
 let cleanupRunning = false;
 let backoffTimer = null;
 let backoffResolve = null;
@@ -205,7 +205,7 @@ async function shutdown(exitCode = 0) {
   if (stopping) return;
   stopping = true;
   cancelBackoff();
-  if (healthTimer) clearInterval(healthTimer);
+  if (healthMonitor) healthMonitor.stop();
   if (cleanupTimer) clearInterval(cleanupTimer);
   try {
     await stopBroker();
@@ -222,10 +222,23 @@ async function shutdown(exitCode = 0) {
 async function handleFailure(kind, error) {
   if (stopping || failureHandling) return;
   failureHandling = true;
-  if (healthTimer) clearInterval(healthTimer);
+  if (healthMonitor) healthMonitor.stop();
   if (cleanupTimer) clearInterval(cleanupTimer);
-  healthySince = null;
-  const { count, delayMs } = tracker.recordFailure(kind, error);
+
+  // Persistence must never prevent the escalating backoff sleep: a state
+  // file that cannot be written must not make us exit and restart immediately.
+  let count = 0;
+  let delayMs = backoffSchedule[0] ?? 2_000;
+  try {
+    const result = tracker.recordFailure(kind, error);
+    count = result.count;
+    if (Number.isFinite(result.delayMs) && result.delayMs > 0) delayMs = result.delayMs;
+  } catch (persistError) {
+    console.warn(
+      `[runner] could not persist failure state: ${persistError?.message || persistError}`,
+    );
+  }
+
   console.error(
     `[runner] ${kind} failed: ${error?.message || error}; `
       + `consecutive failures=${count}, backing off ${delayMs}ms before exit`,
@@ -300,25 +313,19 @@ process.on('SIGTERM', () => { void shutdown(0); });
     console.log(`[broker] managed child ready pid=${broker.pid} instance=${serviceInstanceId}`);
     cleanPreviousBuilds();
 
-    healthySince = Date.now();
-    healthTimer = setInterval(async () => {
-      if (stopping || failureHandling) return;
-      const state = await health();
-      if (state?.pid === broker?.pid && state?.serviceInstanceId === serviceInstanceId) {
-        const now = Date.now();
-        if (healthySince === null) healthySince = now;
-        if (tracker.read().consecutiveFailures > 0 && now - healthySince >= healthyResetMs) {
-          tracker.reset('healthy stable window elapsed');
-          console.log('[runner] service stable; startup failure backoff reset');
-        }
-        return;
-      }
-      healthySince = null;
-      await handleFailure(
+    healthMonitor = createHealthMonitor({
+      healthCheck: health,
+      getBroker: () => broker,
+      getInstanceId: () => serviceInstanceId,
+      tracker,
+      resetWindowMs: healthyResetMs,
+      isActive: () => !stopping && !failureHandling,
+      onFailure: () => handleFailure(
         'health check failed',
         new Error(`broker health state mismatch on :${port}`),
-      );
-    }, healthCheckIntervalMs).unref();
+      ),
+    });
+    healthMonitor.start(healthCheckIntervalMs);
 
     cleanupTimer = setInterval(() => {
       void runPeriodicCleanup();

@@ -18,7 +18,7 @@ fi
 # 清野锁（被 kill/OOM 后残留的单例锁）
 rm -f "$ACS_PROFILE"/Singleton* 2>/dev/null || true
 
-[ -x "$ACS_CHROME_BIN" ] || {
+[ -x "${ACS_CHROME_BIN:-}" ] || {
   echo "[chrome] executable not found: ${ACS_CHROME_BIN:-<unset>}" >&2
   echo "[chrome] set ACS_CHROME_BIN to a Chrome/Chromium executable" >&2
   exit 1
