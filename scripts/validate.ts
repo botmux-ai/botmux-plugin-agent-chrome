@@ -69,6 +69,11 @@ for (const required of [
   'dist/bin/acs-up.sh',
   'dist/bin/acs-down.sh',
   'dist/bin/mcp-launch.sh',
+  'dist/bin/env.sh',
+  'dist/bin/start-display.sh',
+  'dist/bin/start-chrome.sh',
+  'dist/bin/display-common.sh',
+  'dist/bin/cleanup.sh',
   'dist/bin/broker.js',
   'dist/cli/index.js',
   'dist/cli/commands.json',
@@ -106,7 +111,17 @@ for (const rel of [
 }
 
 // Executable bits must survive the copy/bundle for the operator shell entries.
-for (const execRel of ['dist/bin/acs-up.sh', 'dist/bin/acs-down.sh', 'dist/bin/mcp-launch.sh', 'dist/bin/env.sh', 'dist/bin/browser-session']) {
+for (const execRel of [
+  'dist/bin/acs-up.sh',
+  'dist/bin/acs-down.sh',
+  'dist/bin/mcp-launch.sh',
+  'dist/bin/env.sh',
+  'dist/bin/start-display.sh',
+  'dist/bin/start-chrome.sh',
+  'dist/bin/display-common.sh',
+  'dist/bin/cleanup.sh',
+  'dist/bin/browser-session',
+]) {
   const mode = lstatSync(join(rootDir, execRel)).mode & 0o111;
   if (mode === 0) fail(`${execRel} must remain executable (0755)`);
 }
@@ -163,6 +178,65 @@ if (!stackLauncher.includes('--prepare-only')) fail('stack launcher must let the
 const serviceRunner = readFileSync(join(runtimeRoot, 'service/runner.js'), 'utf-8');
 for (const marker of ['ACS_SERVICE_INSTANCE_ID', 'ACS_NOVNC_WEB', 'managed child ready', 'replacing existing listener', 'cleanPreviousBuilds']) {
   if (!serviceRunner.includes(marker)) fail(`service runner is missing broker ownership marker: ${marker}`);
+}
+for (const marker of [
+  'start-failure-state.json',
+  'consecutiveFailures',
+  'ACS_BACKOFF_SCHEDULE_MS',
+  'ACS_HEALTHY_RESET_MS',
+  'cleanup.sh',
+  'interruptibleSleep',
+]) {
+  if (!serviceRunner.includes(marker)) fail(`service runner is missing crash-loop resilience marker: ${marker}`);
+}
+
+// Display probing must verify the real socket + lock PID instead of trusting
+// that a socket path exists.
+const displayCommon = readFileSync(join(runtimeRoot, 'bin/display-common.sh'), 'utf-8');
+for (const marker of [
+  'acs_reclaim_stale_display',
+  'acs_pid_is_xserver',
+  'acs_socket_connectable',
+  '/tmp/.X11-unix',
+  'acs_x_lock_path',
+]) {
+  if (!displayCommon.includes(marker)) fail(`display-common.sh is missing liveness marker: ${marker}`);
+}
+const chromeLauncher = readFileSync(join(runtimeRoot, 'bin/start-chrome.sh'), 'utf-8');
+for (const marker of [
+  '--disable-crash-reporter',
+  '--disable-breakpad',
+  '--disable-component-update',
+  '--disable-background-networking',
+  '--disk-cache-size',
+  '--media-cache-size',
+  'CHROME_PID',
+  'kill -0',
+  'cleanup.sh',
+]) {
+  if (!chromeLauncher.includes(marker)) fail(`start-chrome.sh is missing hardening marker: ${marker}`);
+}
+const cleanupScript = readFileSync(join(runtimeRoot, 'bin/cleanup.sh'), 'utf-8');
+for (const marker of ['BrowserMetrics', 'Crashpad', 'Code Cache', 'Cookies', 'IndexedDB', 'Local Storage']) {
+  if (!cleanupScript.includes(marker)) fail(`cleanup.sh is missing disk-hygiene marker: ${marker}`);
+}
+
+// Public MIT hygiene: runtime scripts must not embed machine-local paths or
+// internal identifiers from the development environment.
+for (const rel of [
+  'bin/env.sh',
+  'bin/start-display.sh',
+  'bin/start-chrome.sh',
+  'bin/display-common.sh',
+  'bin/cleanup.sh',
+  'bin/acs-up.sh',
+  'bin/acs-down.sh',
+  'service/runner.js',
+]) {
+  const code = readFileSync(join(runtimeRoot, rel), 'utf-8');
+  if (code.includes('/data00/') || /byted\.org|bytedance/i.test(code)) {
+    fail(`${rel} must not embed internal paths or identifiers`);
+  }
 }
 
 const commandIndex = readJson(join(runtimeRoot, 'cli/commands.json')) as { commands?: Array<{ name: string }> };

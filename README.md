@@ -33,8 +33,10 @@ sudo apt-get install -y xvfb openbox xcompmgr wmctrl x11vnc websockify \
   xdotool imagemagick curl
 ```
 
-Chrome is detected from the machine-local `/data00/google/chrome/chrome` first,
-then from common Chrome/Chromium command names. Override it when needed:
+Chrome is detected from common install locations (`/opt/google/chrome/chrome`,
+`/usr/lib/chromium/chromium`, `/usr/bin/chromium`) and the
+`google-chrome-stable` / `google-chrome` / `chromium` command names. Override
+it when needed:
 
 ```bash
 export ACS_CHROME_BIN=/path/to/chrome
@@ -95,6 +97,49 @@ botmux plugin service stop agent-chrome
 
 Botmux rejects the lifecycle operation while the service is still running; it
 does not stop the service implicitly.
+
+### Crash-loop resilience and disk hygiene
+
+The display layer verifies that the X11 socket actually accepts connections and
+inspects the PID in `/tmp/.X<N>-lock`. A stale lock/socket left by a killed
+Xvfb is removed for the configured `ACS_DISPLAY` only; a lock owned by a live X
+server is never deleted. If Xvfb is missing or exits immediately, startup fails
+with the `xvfb.log` tail instead of falsely reporting "already running".
+`openbox` and `xcompmgr` are optional: when absent they are skipped with a
+clear notice rather than printing `command not found`.
+
+Chrome launches with crash reporting, Breakpad, component updates and
+background networking disabled, and bounded cache sizes
+(`ACS_CHROME_DISK_CACHE_MB=128`, `ACS_CHROME_MEDIA_CACHE_MB=64`). Before launch,
+`bin/cleanup.sh prelaunch` reclaims stateless products; while the service runs
+it is invoked periodically (`ACS_CLEANUP_INTERVAL_MS`, default one hour):
+
+- `BrowserMetrics/*.pma` (historical files before launch; aged, unopened files
+  at runtime, keeping the newest `ACS_METRICS_KEEP=2`)
+- `Crashpad/` dumps and shader/GPU caches
+- `Default/Cache` and `Default/Code Cache` when they exceed
+  `ACS_CHROME_CACHE_MAX_MB` (default 256 MiB; `0` disables the cap)
+- files older than `ACS_TMP_MAX_AGE_HOURS` (default 24h) in `ACS_TMP`
+- `ACS_LOGS/*.log` larger than `ACS_LOG_MAX_MB` (default 10 MiB), keeping the
+  `ACS_LOG_KEEP_MB` tail (default 2 MiB)
+
+Login state is never removed: Cookies, Login Data, Local/Session Storage,
+Sessions, IndexedDB, Web Data, Preferences, Secure Preferences and the
+top-level `Local State` file are outside every cleanup target.
+
+The service runner records consecutive startup failures in
+`$ACS_RUN/start-failure-state.json` and backs off
+`2s → 5s → 15s → 30s → 60s` before exiting for the external supervisor to
+restart it. The delay is interrupted immediately by SIGINT/SIGTERM, and the
+counter resets after a stable health window (`ACS_HEALTHY_RESET_MS`, default
+60s). The schedule and intervals are overridable via
+`ACS_BACKOFF_SCHEDULE_MS`, `ACS_HEALTH_CHECK_INTERVAL_MS` and
+`ACS_CLEANUP_INTERVAL_MS`.
+
+Note: on current Chromium builds, `BrowserMetrics-*.pma` files are created
+during early startup (even when the X server is unreachable) and are not fully
+suppressed by `--disable-metrics`; the pre-launch and periodic cleanup above
+is the guaranteed bound.
 
 Start a new Codex/agent session after enabling the plugin so it reloads the
 `agent-chrome` MCP configuration and skill.
