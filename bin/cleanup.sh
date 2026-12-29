@@ -46,28 +46,38 @@ METRICS_MIN_AGE_MIN="$(acs_int_env ACS_METRICS_MIN_AGE_MIN 10)"
 METRICS_KEEP="$(acs_int_env ACS_METRICS_KEEP 2)"
 CRASHPAD_AGE_HOURS="$(acs_int_env ACS_CRASHPAD_MAX_AGE_HOURS 1)"
 
-PROFILE="$ACS_PROFILE"
-LOGS="$ACS_LOGS"
-TMPDIR_TO_CLEAN="$ACS_TMP"
-
-# /proc/<pid>/fd symlinks report the canonical target path. If ACS_PROFILE is
-# reached through a symlink/bind mount (common for /root or session tmp dirs),
-# canonicalize for fd matching while keeping the configured path for process
-# cmdline matching.
+# Canonicalize roots before validating them. Raw strings such as "//", "/.",
+# "/tmp/.." or a symlink pointing at "/" must not pass a naive equality check
+# and reach `find ... -delete`. The canonical (resolved) paths are used for
+# every destructive operation afterwards; the raw values are retained for
+# process-cmdline matching because Chrome may be launched through a symlink.
 acs_canonical() {
   readlink -f -- "$1" 2>/dev/null || printf '%s' "$1"
 }
-PROFILE_REAL="$(acs_canonical "$PROFILE")"
 
-# Never operate on an empty root or "/"; a misconfigured override must fail
-# safe without deleting broad filesystem paths.
-for root_name in PROFILE LOGS TMPDIR_TO_CLEAN; do
-  root_value="${!root_name:-}"
-  if [ -z "$root_value" ] || [ "$root_value" = "/" ]; then
-    echo "[cleanup] refusing to run with unsafe $root_name='$root_value'; skipping" >&2
-    exit 0
+PROFILE_RAW="$ACS_PROFILE"
+LOGS_RAW="$ACS_LOGS"
+TMP_RAW="$ACS_TMP"
+
+# Print the canonical path on success; return non-zero (without stdout) for an
+# empty root, a failed canonicalization, or one that resolves to "/".
+validate_root() {
+  local name="$1" raw="$2" canonical
+  if [ -z "$raw" ]; then
+    echo "[cleanup] refusing to run: $name is empty; skipping" >&2
+    return 1
   fi
-done
+  canonical="$(readlink -f -- "$raw" 2>/dev/null)"
+  if [ -z "$canonical" ] || [ "$canonical" = "/" ]; then
+    echo "[cleanup] refusing unsafe $name='$raw' -> '${canonical:-<unresolved>}'; skipping" >&2
+    return 1
+  fi
+  printf '%s' "$canonical"
+}
+
+PROFILE="$(validate_root PROFILE "$PROFILE_RAW")" || exit 0
+LOGS="$(validate_root LOGS "$LOGS_RAW")" || exit 0
+TMPDIR_TO_CLEAN="$(validate_root TMP "$TMP_RAW")" || exit 0
 
 acs_note() { echo "[cleanup] $*"; }
 
@@ -75,12 +85,12 @@ acs_note() { echo "[cleanup] $*"; }
 # Compare NUL-separated cmdline arguments literally (grep -zFx) rather than
 # pgrep/ps regex matching: profile paths may contain regex/glob characters
 # such as '+' or '[' that would otherwise break the match. Both the configured
-# and canonical path forms are checked for symlink/bind-mount setups.
+# (raw) and canonical path forms are checked for symlink/bind-mount setups.
 acs_chrome_running() {
   local needle
-  local needles=("--user-data-dir=$PROFILE")
-  if [ -n "${PROFILE_REAL:-}" ] && [ "$PROFILE_REAL" != "$PROFILE" ]; then
-    needles+=("--user-data-dir=$PROFILE_REAL")
+  local needles=("--user-data-dir=$PROFILE_RAW")
+  if [ -n "$PROFILE" ] && [ "$PROFILE" != "$PROFILE_RAW" ]; then
+    needles+=("--user-data-dir=$PROFILE")
   fi
   for needle in "${needles[@]}"; do
     if grep -zFxq -- "$needle" /proc/[0-9]*/cmdline 2>/dev/null; then
@@ -126,7 +136,7 @@ acs_clean_tmp() {
   [ -d "$TMPDIR_TO_CLEAN" ] || return 0
   # -depth so old directory trees are removed bottom-up; the tmp root itself
   # is never matched (mindepth 1).
-  find "$TMPDIR_TO_CLEAN" -mindepth 1 -depth \
+  find -P "$TMPDIR_TO_CLEAN" -mindepth 1 -depth \
     -mmin "+$((TMP_AGE_HOURS * 60))" -delete 2>/dev/null || true
 }
 
@@ -156,7 +166,7 @@ acs_clean_browser_metrics_prelaunch() {
   local count
   count="$(find "$dir" -maxdepth 1 -type f -name '*.pma' 2>/dev/null | wc -l | tr -d ' ')"
   [ "$count" -gt 0 ] && acs_note "removing $count historical BrowserMetrics .pma file(s)"
-  find "$dir" -maxdepth 1 -type f -name '*.pma' -delete 2>/dev/null || true
+  find -P "$dir" -maxdepth 1 -type f -name '*.pma' -delete 2>/dev/null || true
 }
 
 acs_clean_browser_metrics_runtime() {
@@ -202,7 +212,7 @@ acs_clean_crashpad_prelaunch() {
   local dir="$PROFILE/Crashpad"
   [ -d "$dir" ] || return 0
   acs_note "clearing Crashpad reports/database at $dir"
-  find "$dir" -mindepth 1 -delete 2>/dev/null || true
+  find -P "$dir" -mindepth 1 -delete 2>/dev/null || true
 }
 
 acs_clean_crashpad_runtime() {
@@ -210,7 +220,7 @@ acs_clean_crashpad_runtime() {
   [ -d "$base" ] || return 0
   for sub in reports completed; do
     [ -d "$base/$sub" ] || continue
-    find "$base/$sub" -type f \
+    find -P "$base/$sub" -type f \
       -mmin "+$((CRASHPAD_AGE_HOURS * 60))" -delete 2>/dev/null || true
   done
 }
@@ -240,7 +250,7 @@ acs_clean_http_caches() {
     if [ "$size_mb" -gt "$CACHE_MAX_MB" ]; then
       acs_note "$rel is ${size_mb} MiB > ${CACHE_MAX_MB} MiB limit; clearing contents"
       # Delete contents but keep the cache directory itself (Chrome expects it).
-      find "$dir" -mindepth 1 -delete 2>/dev/null || true
+      find -P "$dir" -mindepth 1 -delete 2>/dev/null || true
     fi
   done
 }
