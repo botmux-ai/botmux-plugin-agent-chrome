@@ -1,6 +1,6 @@
 {
   "name": "@botmux-ai/plugin-agent-chrome",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Agent Chrome Stack plugin for botmux.",
   "repository": {
     "type": "git",
